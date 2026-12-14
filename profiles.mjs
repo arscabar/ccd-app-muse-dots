@@ -1,45 +1,59 @@
 import {homedir} from 'node:os'
 import {join} from 'node:path'
 import {existsSync} from 'node:fs'
+import {connection} from './connection.mjs'
 
 const profiles=new Map()
 export function session(background,interactive,stored){
+  let active=background
   const status=async()=>{
-    if(!background.isRunning()){
+    if(!active.isRunning()){
+      active=background
       if(!stored())return {loggedIn:false}
       await background.launch()
     }
-    return background.status()
+    return active.status()
   }
   return {
     status,
-    async login(timeout){
-      const current=await status()
-      if(current.loggedIn)return current
-      if(background.isRunning())await background.close()
-      const visible=await interactive()
-      try{
-        if(!(await visible.login(timeout)).loggedIn)return {loggedIn:false}
-      }finally{await visible.close()}
-      return status()
+    connection:wait=>connection(active.page,wait),
+    async reconnect(){
+      if(!active.isRunning())return
+      const p=active.page
+      if(active!==background){
+        await p.bringToFront()
+        return '열린 Muse 창에서 작성 중인 내용을 확인한 후 새로고침하세요.'
+      }
+      if(!active._isAppOrigin(p.url())||(await active.composerText()).trim())
+        return '기존 입력을 보호하기 위해 새로고침하지 않았습니다.'
+      await p.reload({waitUntil:'domcontentloaded',timeout:15000})
     },
-    listChats:()=>background.listChats(),
-    newChat:()=>background.newChat(),
+    async login(timeout){
+      if(background.isRunning())await background.close()
+      active=await interactive()
+      if(!active.isRunning())await active.launch()
+      await active.page.bringToFront()
+      return active.login(timeout)
+    },
+    listChats:()=>active.listChats(),
+    newChat:()=>active.newChat(),
     async openChat(i){
-      const page=background.page
+      const page=active.page
       const last=await page.locator('[data-message-item]').last().elementHandle({timeout:500}).catch(()=>null)
       try{
-        await background.openChat(i)
+        await active.openChat(i)
         if(last)await page.waitForFunction(node=>!node.isConnected,last,{timeout:8000})
       }finally{await last?.dispose()}
     },
+    visible:()=>active!==background&&active.isRunning(),
     close:()=>background.isRunning()?background.close():undefined,
-    readChat:n=>background.readChat(n),
-    context:()=>background.relayContext(),
-    chat:(text,opts)=>background.chat(text,opts)
+    readChat:n=>active.readChat(n),
+    context:()=>active.relayContext(),
+    chat:(text,opts)=>active.chat(text,opts)
   }
 }
 export async function releaseProfiles(){
+  if([...profiles.values()].some(session=>session.visible()))return false
   await Promise.all([...profiles.values()].map(session=>session.close()))
   profiles.clear()
 }
